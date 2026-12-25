@@ -48,12 +48,24 @@ def load_dataset(data_dir='data/trashnet/data/dataset-resized'):
         if not os.path.exists(class_dir):
             continue
         
-        for filename in os.listdir(class_dir):
+        # Sorted, because the split below depends on the order and
+        # os.listdir gives a different order on some file systems
+        for filename in sorted(os.listdir(class_dir)):
             if filename.lower().endswith(('.jpg', '.jpeg', '.png')):
                 image_paths.append(os.path.join(class_dir, filename))
                 labels.append(class_idx)
     
     return image_paths, labels
+
+def split_dataset(image_paths, labels):
+    """Split into 70% train, 15% validation and 15% test, always the same way"""
+    X_train, X_temp, y_train, y_temp = train_test_split(
+        image_paths, labels, test_size=0.3, random_state=42, stratify=labels
+    )
+    X_val, X_test, y_val, y_test = train_test_split(
+        X_temp, y_temp, test_size=0.5, random_state=42, stratify=y_temp
+    )
+    return X_train, X_val, X_test, y_train, y_val, y_test
 
 def create_model(num_classes=NUM_CLASSES, pretrained=True):
     """Create a ResNet18 model for waste classification"""
@@ -100,12 +112,7 @@ def train_model(epochs=10, batch_size=32, learning_rate=0.001):
     print(f'Total images: {len(image_paths)}')
     
     # Split dataset
-    X_train, X_temp, y_train, y_temp = train_test_split(
-        image_paths, labels, test_size=0.3, random_state=42, stratify=labels
-    )
-    X_val, X_test, y_val, y_test = train_test_split(
-        X_temp, y_temp, test_size=0.5, random_state=42, stratify=y_temp
-    )
+    X_train, X_val, X_test, y_train, y_val, y_test = split_dataset(image_paths, labels)
     
     print(f'Train: {len(X_train)}, Val: {len(X_val)}, Test: {len(X_test)}')
     
@@ -203,7 +210,7 @@ def train_model(epochs=10, batch_size=32, learning_rate=0.001):
     
     # Test phase
     print('\nEvaluating on test set...')
-    model.load_state_dict(torch.load('models/waste_classifier.pth'))
+    model.load_state_dict(torch.load('models/waste_classifier.pth', weights_only=True))
     model.eval()
     correct = 0
     total = 0

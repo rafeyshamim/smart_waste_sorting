@@ -5,16 +5,41 @@ import torch
 import torch.nn as nn
 from torchvision import transforms, models
 from PIL import Image
-import json
+from io import BytesIO
 import os
 
 CLASSES = ['glass', 'paper', 'cardboard', 'plastic', 'metal', 'trash']
 NUM_CLASSES = len(CLASSES)
+MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'models', 'waste_classifier.pth')
+
+IMAGE_FORMATS = ('PNG', 'JPEG', 'GIF', 'WEBP')
+# A small file can unpack to a huge picture and use up the memory.
+MAX_IMAGE_PIXELS = 50_000_000
+
+class ModelNotFoundError(RuntimeError):
+    """The trained model file is missing"""
+
+class InvalidImageError(ValueError):
+    """The data is not an image that can be classified"""
+
+def load_image(source):
+    """Open an image safely as RGB. The size is checked before unpacking."""
+    try:
+        with Image.open(source, formats=IMAGE_FORMATS) as image:
+            width, height = image.size
+            if width * height > MAX_IMAGE_PIXELS:
+                raise InvalidImageError(f'image too large: {width}x{height} pixels')
+            return image.convert('RGB')
+    except InvalidImageError:
+        raise
+    except Exception as e:
+        # Pillow raises many different errors for broken files
+        raise InvalidImageError(f'unreadable image: {e}') from e
 
 class WasteClassifier:
     """Waste classification model wrapper"""
     
-    def __init__(self, model_path='models/waste_classifier.pth'):
+    def __init__(self, model_path=MODEL_PATH):
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         self.model = self._load_model(model_path)
         self.transform = transforms.Compose([
@@ -26,17 +51,20 @@ class WasteClassifier:
     
     def _load_model(self, model_path):
         """Load the trained model"""
+        # An untrained model would answer with random classes
+        if not os.path.exists(model_path):
+            raise ModelNotFoundError(
+                f'Trained model not found at {model_path}. Run "python train_model.py" first.'
+            )
+        
         # Create model architecture
         model = models.resnet18(weights=None)
         num_features = model.fc.in_features
         model.fc = nn.Linear(num_features, NUM_CLASSES)
         
-        # Load weights if model exists
-        if os.path.exists(model_path):
-            model.load_state_dict(torch.load(model_path, map_location=self.device))
-            print(f'Model loaded from {model_path}')
-        else:
-            print(f'Warning: Model not found at {model_path}. Using untrained model.')
+        # weights_only: a manipulated model file cannot run code
+        model.load_state_dict(torch.load(model_path, map_location=self.device, weights_only=True))
+        print(f'Model loaded from {model_path}')
         
         model = model.to(self.device)
         model.eval()
@@ -44,7 +72,7 @@ class WasteClassifier:
     
     def predict(self, image_path):
         """
-        Predict waste class for an image
+        Predict waste class for an image file
         
         Args:
             image_path: Path to the image file
@@ -52,41 +80,7 @@ class WasteClassifier:
         Returns:
             dict: Prediction results with class name and confidence
         """
-        try:
-            # Load and preprocess image
-            image = Image.open(image_path).convert('RGB')
-            image_tensor = self.transform(image).unsqueeze(0).to(self.device)
-            
-            # Predict
-            with torch.no_grad():
-                outputs = self.model(image_tensor)
-                probabilities = torch.nn.functional.softmax(outputs[0], dim=0)
-                confidence, predicted = torch.max(probabilities, 0)
-                predicted_class_idx = predicted.item()
-                confidence_score = confidence.item()
-            
-            # Get class name
-            predicted_class = self.classes[predicted_class_idx]
-            
-            # Get all class probabilities
-            all_probabilities = probabilities.cpu().numpy()
-            class_probabilities = {
-                self.classes[i]: float(all_probabilities[i])
-                for i in range(len(self.classes))
-            }
-            
-            return {
-                'class': predicted_class,
-                'confidence': confidence_score,
-                'all_probabilities': class_probabilities
-            }
-        
-        except Exception as e:
-            return {
-                'error': str(e),
-                'class': None,
-                'confidence': 0.0
-            }
+        return self._predict_image(load_image(image_path))
     
     def predict_from_bytes(self, image_bytes):
         """
@@ -98,42 +92,24 @@ class WasteClassifier:
         Returns:
             dict: Prediction results with class name and confidence
         """
-        try:
-            # Load image from bytes
-            from io import BytesIO
-            image = Image.open(BytesIO(image_bytes)).convert('RGB')
-            image_tensor = self.transform(image).unsqueeze(0).to(self.device)
-            
-            # Predict
-            with torch.no_grad():
-                outputs = self.model(image_tensor)
-                probabilities = torch.nn.functional.softmax(outputs[0], dim=0)
-                confidence, predicted = torch.max(probabilities, 0)
-                predicted_class_idx = predicted.item()
-                confidence_score = confidence.item()
-            
-            # Get class name
-            predicted_class = self.classes[predicted_class_idx]
-            
-            # Get all class probabilities
-            all_probabilities = probabilities.cpu().numpy()
-            class_probabilities = {
-                self.classes[i]: float(all_probabilities[i])
-                for i in range(len(self.classes))
-            }
-            
-            return {
-                'class': predicted_class,
-                'confidence': confidence_score,
-                'all_probabilities': class_probabilities
-            }
+        return self._predict_image(load_image(BytesIO(image_bytes)))
+    
+    def _predict_image(self, image):
+        image_tensor = self.transform(image).unsqueeze(0).to(self.device)
         
-        except Exception as e:
-            return {
-                'error': str(e),
-                'class': None,
-                'confidence': 0.0
+        with torch.no_grad():
+            outputs = self.model(image_tensor)
+            probabilities = torch.nn.functional.softmax(outputs[0], dim=0)
+            confidence, predicted = torch.max(probabilities, 0)
+        
+        return {
+            'class': self.classes[predicted.item()],
+            'confidence': confidence.item(),
+            'all_probabilities': {
+                name: float(probability)
+                for name, probability in zip(self.classes, probabilities.cpu())
             }
+        }
 
 # Global classifier instance
 classifier = None
